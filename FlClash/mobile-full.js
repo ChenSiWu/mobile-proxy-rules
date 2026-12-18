@@ -181,7 +181,7 @@ function buildMobileConfig(input) {
   config["proxy-groups"] = groups;
   config["rule-providers"] = providers;
   config.rules = uniqueRules(rules);
-  adaptMobileDns(config, adapter, mainName);
+  protectMobileTraffic(config, adapter, mainName);
   config["x-mobile-full"] = MOBILE_RULES_VERSION;
   validateGraph(groups);
   return config;
@@ -243,19 +243,53 @@ function adaptGrayfox(config, adapter) {
   const source = config.rules;
   const before = source.findIndex(r => /^(?:GEOIP,CN,DIRECT(?:,no-resolve)?|MATCH,Final)$/i.test(r));
   config.rules = [...rules, ...source.slice(0, before), "RULE-SET," + NS + "geolocation-cn,DIRECT", ...source.slice(before)];
-  adaptMobileDns(config, adapter, adapter.main);
+  protectMobileTraffic(config, adapter, adapter.main);
   config["x-mobile-grayfox"] = MOBILE_RULES_VERSION;
   validateGraph(groups);
   return config;
 }
 
+function protectMobileTraffic(config, adapter, mainName) {
+  const managedDns = adaptMobileDns(config, adapter, mainName);
+  const guards = [];
+  // A non-UDP proxy is skipped by the rule engine, not treated as a failed dial.
+  // Keep these pairs adjacent and insert them AFTER normal rule deduplication.
+  function guarded(match, target) {
+    guards.push(match + "," + target, match + ",REJECT");
+  }
+  guarded("DST-PORT,3478/5349/19302-19309", mainName);
+  guarded("DOMAIN-REGEX,(^|[.])(stun|turn)s?[0-9]*[.-]", mainName);
+  guarded("DST-PORT,853", mainName);
+
+  if (managedDns) {
+    // The matched templates have HTTPS upstreams ending in #<main group>.
+    config.dns.nameserver = config.dns.nameserver.map(url => url + "&ecs=0.0.0.0/0&ecs-override=true");
+    const relay = NS + "dns_relay";
+    if (config.proxies.some(p => p.name === relay) || config["proxy-groups"].some(g => g.name === relay)) {
+      throw new Error("Reserved DNS relay name collision");
+    }
+    // This internal outbound is never added to node selectors or health checks.
+    config.proxies.push({ name: relay, type: "dns" });
+    guarded("DST-PORT,53", relay);
+  }
+
+  const rules = config.rules.filter(rule => rule !== "DST-PORT,853," + mainName &&
+    !(managedDns && rule === "DST-PORT,53," + mainName));
+  const privateEnd = rules.indexOf("RULE-SET," + NS + "private_ip,DIRECT,no-resolve");
+  if (privateEnd < 0) throw new Error("Missing private routing boundary");
+  rules.splice(privateEnd + 1, 0, ...guards);
+  const last = rules[rules.length - 1];
+  if (last.startsWith("MATCH,")) {
+    // Never fall out of the rule list to implicit DIRECT on unsupported UDP.
+    rules.splice(-1, 0, "NETWORK,UDP," + last.slice(6), "NETWORK,UDP,REJECT");
+  }
+  config.rules = rules;
+}
+
 function adaptMobileDns(config, adapter, mainName) {
   const dns = config.dns;
   if (!dns?.enable) return;
-  if (adapter.kind !== "mnk") {
-    adaptFeedDns(dns, adapter, mainName);
-    return;
-  }
+  if (adapter.kind !== "mnk") return adaptFeedDns(dns, adapter, mainName);
   const legacyNameservers = ["quic://unfiltered.adguard-dns.com:853#" + mainName, "tls://1.1.1.1:853#" + mainName];
   const domainNameservers = ["https://dns10.quad9.net/dns-query#" + mainName, "https://unfiltered.adguard-dns.com/dns-query#" + mainName];
   const legacyMobileDns = [MOBILE_RULES_VERSION, LEGACY_RULES_VERSION].includes(config["x-mobile-full"]) &&
@@ -279,6 +313,7 @@ function adaptMobileDns(config, adapter, mainName) {
   ] : domainNameservers;
   dns["nameserver-policy"] = { ["rule-set:" + NS + "geolocation-cn"]: domestic, ...(dns["nameserver-policy"] || {}) };
   config["x-mobile-dns"] = MOBILE_DNS_VERSION;
+  return true;
 }
 
 function adaptFeedDns(dns, adapter, mainName) {
@@ -325,6 +360,7 @@ function adaptFeedDns(dns, adapter, mainName) {
   if (!dns.listen || dns.listen === "127.0.0.1:1053") {
     dns.listen = MOBILE_CLIENT === "Bettbox" ? "127.0.0.1:10053" : "127.0.0.1:1053";
   }
+  return true;
 }
 
 function detectSubscription(config) {
