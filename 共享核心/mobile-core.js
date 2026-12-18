@@ -5,6 +5,7 @@ const MOBILE_RULES_VERSION = "2026.12.18-1";
 const LEGACY_RULES_VERSION = "2026.10.25-4";
 const MOBILE_DNS_VERSION = "2026.10.30-1";
 const NS = "mobile_full_";
+const LOCAL_DNS_ZONES = ["+.lan", "+.local", "+.localhost", "+.home.arpa"];
 const INFO_NODE = /^(?:剩余流量|已用流量|流量重置|套餐到期|到期时间|过期时间|官网|订阅地址|更新订阅|有效期|距离下次重置|Traffic|Expire|Reset)/i;
 const FEED_NOTICE = /^[^A-Za-z0-9一-龥]*(?:(?:当前官网|官网|套餐|流量|周期|更新提醒|剩余流量|已用流量|流量重置|套餐到期|到期时间|过期时间|距离下次重置剩余|订阅地址|有效期)\s*[:：|｜]|超时请重新导入订阅|请仔细阅读文档教程)/;
 const QIANLINK_CATEGORIES = [
@@ -297,14 +298,20 @@ function adaptFeedDns(dns, adapter, mainName) {
     dns["direct-nameserver"] = domestic;
     dns.nameserver = ["https://9.9.9.10/dns-query#" + mainName, "https://94.140.14.140/dns-query#" + mainName];
   }
+  // Fake-IP exclusions alone still send real LAN lookups to the public resolver.
+  // Keep explicit feed exceptions, and use the same policy when DIRECT resolves again.
   const policy = dns["nameserver-policy"] || {};
+  for (const zone of LOCAL_DNS_ZONES) {
+    if (!(zone in policy)) policy[zone] = ["system"];
+  }
   const domesticKey = "rule-set:" + NS + "geolocation-cn";
   if (!(domesticKey in policy)) policy[domesticKey] = domestic;
   dns["nameserver-policy"] = policy;
+  if (dns["direct-nameserver-follow-policy"] === undefined) dns["direct-nameserver-follow-policy"] = true;
   if ((dns["fake-ip-filter-mode"] || "blacklist") === "blacklist") {
     dns["enhanced-mode"] = "fake-ip";
     dns["fake-ip-range"] = dns["fake-ip-range"] || "198.18.0.1/15";
-    dns["fake-ip-filter"] = unique(["rule-set:" + NS + "private", "rule-set:" + NS + "geolocation-cn", ...(dns["fake-ip-filter"] || [])]);
+    dns["fake-ip-filter"] = unique([...LOCAL_DNS_ZONES, "rule-set:" + NS + "private", "rule-set:" + NS + "geolocation-cn", ...(dns["fake-ip-filter"] || [])]);
   }
   if (!dns.listen || dns.listen === "127.0.0.1:1053") {
     dns.listen = MOBILE_CLIENT === "Bettbox" ? "127.0.0.1:10053" : "127.0.0.1:1053";
