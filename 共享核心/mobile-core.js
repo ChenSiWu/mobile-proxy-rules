@@ -1,10 +1,19 @@
 "use strict";
 
 // CATALOG and MOBILE_CLIENT are inserted by build.cjs.
-const MOBILE_RULES_VERSION = "2026.10.25-4";
+const MOBILE_RULES_VERSION = "2026.12.18-1";
+const LEGACY_RULES_VERSION = "2026.10.25-4";
 const MOBILE_DNS_VERSION = "2026.10.30-1";
 const NS = "mobile_full_";
 const INFO_NODE = /^(?:剩余流量|已用流量|流量重置|套餐到期|到期时间|过期时间|官网|订阅地址|更新订阅|有效期|距离下次重置|Traffic|Expire|Reset)/i;
+const FEED_NOTICE = /^[^A-Za-z0-9一-龥]*(?:(?:当前官网|官网|套餐|流量|周期|更新提醒|剩余流量|已用流量|流量重置|套餐到期|到期时间|过期时间|距离下次重置剩余|订阅地址|有效期)\s*[:：|｜]|超时请重新导入订阅|请仔细阅读文档教程)/;
+const QIANLINK_CATEGORIES = [
+  ["WiFi Call", /wi[\s-]*fi[\s-]*call/i],
+  ["动态家庭", /(?:动态|轮换)(?:家庭|家宽)/],
+  ["静态家庭", /(?:静态|固定)(?:家庭|家宽)/],
+  ["家庭（未标动静）", /[（(](?:家庭|家宽)(?:ATT)?[）)]/i],
+  ["机房", /机房/],
+];
 const BUILTIN = new Set(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]);
 const DIRECT_TYPES = new Set(["direct", "reject", "reject-drop", "pass", "dns", "compatible"]);
 const REGIONS = [
@@ -28,33 +37,41 @@ function main(input) {
   if (!adapter) return input;
 
   const config = JSON.parse(JSON.stringify(input));
-  if (input["x-mobile-full"] === MOBILE_RULES_VERSION) {
-    adaptMobileDns(config, adapter, MOBILE_CLIENT === "Bettbox" ? "默认代理" : adapter.main);
+  if (adapter.kind === "grayfox") return adaptGrayfox(config, adapter);
+  const originalGroups = config["proxy-groups"] || [];
+  const mainName = MOBILE_CLIENT === "Bettbox" && adapter.kind !== "qianlink" ? "默认代理" : adapter.main;
+  if ([MOBILE_RULES_VERSION, LEGACY_RULES_VERSION].includes(input["x-mobile-full"])) {
+    // An already rendered configuration cannot safely be treated as a fresh feed.
+    adaptMobileDns(config, adapter, mainName);
     return config;
   }
-  const originalGroups = config["proxy-groups"] || [];
   const sourceMain = originalGroups.find(g => g.name === adapter.main);
-  const mainName = MOBILE_CLIENT === "Bettbox" ? "默认代理" : adapter.main;
   const catchName = MOBILE_CLIENT === "Bettbox" ? "漏网之鱼" : adapter.catchName;
   const nodes = config.proxies || [];
   const nodeNames = new Set(nodes.map(p => p.name));
   if (nodeNames.size !== nodes.length) throw new Error("Duplicate source proxy names; refuse to rename nodes");
-  const realNames = nodes.filter(p => !DIRECT_TYPES.has(String(p.type).toLowerCase()) && !INFO_NODE.test(p.name)).map(p => p.name);
-  const infoNames = nodes.filter(p => INFO_NODE.test(p.name)).map(p => p.name);
+  const infoNames = nodes.filter(p => isNotice(p.name, adapter)).map(p => p.name);
+  const notices = new Set(infoNames);
+  const realNames = nodes.filter(p => !DIRECT_TYPES.has(String(p.type).toLowerCase()) && !notices.has(p.name)).map(p => p.name);
+  const realSet = new Set(realNames);
   const providerNames = Object.keys(config["proxy-providers"] || {});
   if (!realNames.length && !providerNames.length) throw new Error("No usable source nodes or proxy-providers");
 
-  const pool = providerNames.length ? { use: providerNames, "exclude-filter": INFO_NODE.source } : {};
+  const exclude = adapter.kind === "mnk" ? INFO_NODE.source : INFO_NODE.source + "|" + FEED_NOTICE.source;
+  const pool = providerNames.length ? { use: providerNames, "exclude-filter": exclude } : {};
   const groups = [];
   const reserved = new Set([mainName, "自动选择", "故障转移", "手动选择", "直连", catchName]);
   const serviceNames = new Set(CATALOG.services.map(s => s.name));
   const adName = MOBILE_CLIENT === "FlClash" && adapter.kind === "ikuuu" ? "🛑 拦截广告" : "AdBlock";
   const categories = originalGroups.filter(g => !reserved.has(g.name) && !serviceNames.has(g.name) &&
     g.name !== adapter.main && g.name !== adapter.catchName && g.name !== "🛑 拦截广告");
+  if (adapter.kind === "qianlink") addQianlinkCategories(categories, realNames);
   for (const [name, regex] of REGIONS) {
     if (categories.some(g => g.name === name)) continue;
     const members = realNames.filter(n => regex.test(n.replace(/[\u200B\uFEFF]/g, "")));
-    if (members.length) categories.push({ name, type: "select", proxies: members });
+    if (members.length && (adapter.kind === "mnk" || members.length < realNames.length)) {
+      categories.push({ name, type: "select", proxies: members });
+    }
   }
   for (const [name, regex] of [
     ["低倍率节点", /(?:0\.[0-5]\s*[xX倍×*]|低倍|免费|\bfree\b)/i],
@@ -62,17 +79,23 @@ function main(input) {
   ]) {
     if (categories.some(g => g.name === name)) continue;
     const members = realNames.filter(n => regex.test(n));
-    if (members.length) categories.push({ name, type: "select", proxies: members });
+    if (members.length && (adapter.kind === "mnk" || members.length < realNames.length)) {
+      categories.push({ name, type: "select", proxies: members });
+    }
   }
   const otherNames = realNames.filter(n => !REGIONS.some(([, regex]) => regex.test(n)));
-  if (otherNames.length && !categories.some(g => g.name === "其他节点")) {
+  if (otherNames.length && (adapter.kind === "mnk" || otherNames.length < realNames.length) && !categories.some(g => g.name === "其他节点")) {
     categories.push({ name: "其他节点", type: "select", proxies: otherNames });
   }
   // Only pure node selectors can appear inside the main group. Business groups may point back to it.
-  const nodeCategoryNames = new Set([...REGIONS.map(([name]) => name), "低倍率节点", "高倍率节点", "其他节点", "WiFi Call", "动态家庭", "静态家庭", "机房", "CNIX专线"]);
+  const nodeCategoryNames = new Set([...REGIONS.map(([name]) => name), "低倍率节点", "高倍率节点", "其他节点", ...QIANLINK_CATEGORIES.map(([name]) => name), "CNIX专线"]);
   const categoryNames = categories.filter(g => nodeCategoryNames.has(g.name) &&
     (g.proxies || []).every(n => nodeNames.has(n) || BUILTIN.has(n))).map(g => g.name);
-  const allChoices = unique(["自动选择", "故障转移", ...infoNames, ...categoryNames, "手动选择", ...realNames, "DIRECT"]);
+  // Keep the feed's first actual exit on first binding. Existing saved choices still win.
+  const first = (sourceMain.proxies || []).find(n => realSet.has(n));
+  const initial = first && adapter.kind !== "mnk" && mainName === adapter.main ? [first] : [];
+  const mainNotices = adapter.kind === "mnk" ? infoNames : [];
+  const allChoices = unique([...initial, "自动选择", "故障转移", ...mainNotices, ...categoryNames, "手动选择", ...realNames, "DIRECT"]);
   groups.push({ ...sourceMain, name: mainName, type: "select", ...pool, proxies: allChoices });
   groups.push(makeProbe("自动选择", "url-test", realNames, pool));
   groups.push(makeProbe("故障转移", "fallback", realNames, pool));
@@ -93,16 +116,8 @@ function main(input) {
   const choices = unique([mainName, "手动选择", "自动选择", "故障转移", ...categoryNames, ...realNames, "DIRECT"]);
   const providers = { ...(config["rule-providers"] || {}) };
   const rules = [];
-  const addProvider = (key, definition) => {
-    const name = NS + key;
-    if (Object.prototype.hasOwnProperty.call(providers, name)) throw new Error("Reserved rule-provider name collision: " + name);
-    const provider = { ...definition, path: "./ruleset/" + NS + key + ".mrs" };
-    if (MOBILE_CLIENT !== "Bettbox") delete provider["path-in-bundle"];
-    providers[name] = provider;
-    return name;
-  };
   for (const key of ["private", "private_ip", "apple_cn", "microsoft_cn", "geolocation-cn", "geolocation-!cn", "cn_ip"]) {
-    addProvider(key, CATALOG.base[key]);
+    addProvider(providers, key, CATALOG.base[key]);
   }
   rules.push("DOMAIN,cdn.jsdmirror.com,DIRECT", "RULE-SET," + NS + "private,DIRECT", "RULE-SET," + NS + "private_ip,DIRECT,no-resolve");
 
@@ -123,7 +138,7 @@ function main(input) {
     groups.push({ ...old, name, type: "select", ...pool,
       proxies: isAds ? unique([...adDefaults, "PASS", "REJECT", ...choices]) : choices,
       icon: service.icon });
-    for (const [key, provider] of Object.entries(service.providers)) addProvider(key, provider);
+    for (const [key, provider] of Object.entries(service.providers)) addProvider(providers, key, provider);
     for (const rule of service.rules) {
       const parts = splitRule(rule);
       if (parts[0] === "RULE-SET") parts[1] = NS + parts[1];
@@ -136,9 +151,10 @@ function main(input) {
   rules.push(...serviceRules.filter(r => !/,no-resolve$/.test(r) && !r.includes("," + NS + "category-ads,")));
   rules.push(...serviceRules.filter(r => /,no-resolve$/.test(r)));
   rules.push(...preserved.supplementary);
-  rules.push("RULE-SET," + NS + "geolocation-cn,直连");
+  const domestic = adapter.kind === "ikuuu" && categories.some(g => g.name === "🇨🇳 国内网站") ? "🇨🇳 国内网站" : "直连";
+  rules.push("RULE-SET," + NS + "geolocation-cn," + domestic);
   rules.push("RULE-SET," + NS + "geolocation-!cn," + mainName);
-  rules.push("RULE-SET," + NS + "cn_ip,直连,no-resolve");
+  rules.push("RULE-SET," + NS + "cn_ip," + domestic + ",no-resolve");
   rules.push("MATCH," + catchName);
   groups.push(...categories);
   groups.push({ name: catchName, type: "select", ...pool, proxies: choices });
@@ -147,7 +163,8 @@ function main(input) {
   if (groups.length !== new Set(groups.map(g => g.name)).size) throw new Error("Duplicate group names");
   for (const group of groups) {
     if (nodeNames.has(group.name)) throw new Error("Source node and generated group have the same name: " + group.name);
-    if (group.proxies) group.proxies = unique(group.proxies.filter(n => names.has(n) && n !== group.name));
+    if (group.proxies) group.proxies = unique(group.proxies.filter(n => names.has(n) && n !== group.name &&
+      (adapter.kind === "mnk" || !notices.has(n))));
     if (!group.proxies?.length && !group.use?.length) throw new Error("Empty group: " + group.name);
   }
   config.proxies = nodes;
@@ -160,12 +177,78 @@ function main(input) {
   return config;
 }
 
+function isNotice(name, adapter) {
+  return INFO_NODE.test(name) || (adapter.kind !== "mnk" && FEED_NOTICE.test(name));
+}
+
+function addProvider(providers, key, definition) {
+  const name = NS + key;
+  if (Object.prototype.hasOwnProperty.call(providers, name)) throw new Error("Reserved rule-provider name collision: " + name);
+  const provider = { ...definition, path: "./ruleset/" + name + ".mrs" };
+  if (MOBILE_CLIENT !== "Bettbox") delete provider["path-in-bundle"];
+  providers[name] = provider;
+}
+
+function addQianlinkCategories(categories, realNames) {
+  const nodes = new Set(realNames);
+  const assigned = new Set();
+  for (const [name, pattern] of QIANLINK_CATEGORIES) {
+    const original = categories.find(g => g.name === name);
+    let members = (original?.proxies || []).filter(n => nodes.has(n));
+    if (!members.length && !original?.use?.length) {
+      members = realNames.filter(n => pattern.test(n) && (name !== "家庭（未标动静）" || !assigned.has(n)));
+    }
+    if (name === "动态家庭" || name === "静态家庭") for (const node of members) assigned.add(node);
+    // A missing category is optional. A referenced but empty one must not silently change exit.
+    if (original && !original.use?.length) {
+      const listed = (original.proxies || []).filter(n => BUILTIN.has(n) || nodes.has(n));
+      original.proxies = unique([...listed, ...members]);
+      if (!original.proxies.length) original.proxies = ["REJECT"];
+    } else if (!original && members.length) {
+      categories.push({ name, type: "select", proxies: members });
+    }
+  }
+}
+
+function adaptGrayfox(config, adapter) {
+  if (config["x-mobile-grayfox"] === MOBILE_RULES_VERSION) return config;
+  const groups = config["proxy-groups"];
+  const main = groups.find(g => g.name === adapter.main);
+  const notices = new Set((config.proxies || []).filter(p => isNotice(p.name, adapter)).map(p => p.name));
+  for (const group of groups) {
+    if (!Array.isArray(group.proxies)) continue;
+    group.proxies = unique(group.proxies.filter(n => !notices.has(n)));
+    if (!group.proxies.length && !group.use?.length) throw new Error("No usable Grayfox candidates");
+    if (["Auto", "Fallback"].includes(group.name) && /^http:\/\//i.test(group.url || "")) {
+      group.url = "https://www.gstatic.com/generate_204";
+    }
+  }
+  main.proxies = unique([...main.proxies, "Auto", "Fallback"]);
+  const providers = config["rule-providers"] || {};
+  for (const key of ["private", "private_ip", "geolocation-cn"]) addProvider(providers, key, CATALOG.base[key]);
+  config["rule-providers"] = providers;
+  const rules = ["DOMAIN,cdn.jsdmirror.com,DIRECT", "RULE-SET," + NS + "private,DIRECT",
+    "RULE-SET," + NS + "private_ip,DIRECT,no-resolve"];
+  // Keep the feed's business order, GEOIP fallback and original Final selector.
+  const source = config.rules;
+  const before = source.findIndex(r => /^(?:GEOIP,CN,DIRECT(?:,no-resolve)?|MATCH,Final)$/i.test(r));
+  config.rules = [...rules, ...source.slice(0, before), "RULE-SET," + NS + "geolocation-cn,DIRECT", ...source.slice(before)];
+  adaptMobileDns(config, adapter, adapter.main);
+  config["x-mobile-grayfox"] = MOBILE_RULES_VERSION;
+  validateGraph(groups);
+  return config;
+}
+
 function adaptMobileDns(config, adapter, mainName) {
   const dns = config.dns;
-  if (adapter.kind !== "mnk" || !dns?.enable) return;
+  if (!dns?.enable) return;
+  if (adapter.kind !== "mnk") {
+    adaptFeedDns(dns, adapter, mainName);
+    return;
+  }
   const legacyNameservers = ["quic://unfiltered.adguard-dns.com:853#" + mainName, "tls://1.1.1.1:853#" + mainName];
   const domainNameservers = ["https://dns10.quad9.net/dns-query#" + mainName, "https://unfiltered.adguard-dns.com/dns-query#" + mainName];
-  const legacyMobileDns = config["x-mobile-full"] === MOBILE_RULES_VERSION &&
+  const legacyMobileDns = [MOBILE_RULES_VERSION, LEGACY_RULES_VERSION].includes(config["x-mobile-full"]) &&
     dns["enhanced-mode"] === "fake-ip" && (JSON.stringify(dns.nameserver) === JSON.stringify(legacyNameservers) ||
       (config["x-mobile-dns"] === MOBILE_DNS_VERSION && JSON.stringify(dns.nameserver) === JSON.stringify(domainNameservers)));
   if (dns["enhanced-mode"] !== "redir-host" && !legacyMobileDns) return;
@@ -188,38 +271,117 @@ function adaptMobileDns(config, adapter, mainName) {
   config["x-mobile-dns"] = MOBILE_DNS_VERSION;
 }
 
+function adaptFeedDns(dns, adapter, mainName) {
+  const known = (list, re) => Array.isArray(list) && list.length && list.every(n => typeof n === "string" && re.test(n));
+  const domestic = ["https://223.5.5.5/dns-query#DIRECT", "https://1.12.12.12/dns-query#DIRECT"];
+  const bootstrap = /^(?:223\.5\.5\.5|119\.29\.29\.29|223\.6\.6\.6|114\.114\.114\.114|8\.8\.8\.8|tls:\/\/(?:223\.5\.5\.5|223\.6\.6\.6|1\.12\.12\.12|120\.53\.53\.53))$/;
+  const original = dns.nameserver;
+  if (!known(dns["default-nameserver"], bootstrap)) return;
+  if (adapter.kind === "qianlink") {
+    if (!known(original, /^https:\/\/(?:8\.8\.8\.8|8\.8\.4\.4|1\.0\.0\.2|1\.1\.1\.1)\/dns-query#默认$/)) return;
+    // Preserve carrier-specific DNS exceptions, including genuine Wi-Fi Calling policies.
+    if (!known(dns["proxy-server-nameserver"], /^https:\/\//) || !known(dns["direct-nameserver"], /^https:\/\//)) return;
+  } else if (adapter.kind === "ikuuu") {
+    if (!known(original, /^(?:119\.29\.29\.29|223\.5\.5\.5|tls:\/\/(?:223\.5\.5\.5|223\.6\.6\.6|dot\.pub|1\.12\.12\.12|120\.53\.53\.53))$/) ||
+        dns.fallback?.length || dns["proxy-server-nameserver"]?.length || dns["direct-nameserver"]?.length) return;
+  } else {
+    if (!known(original, /^https:\/\/(?:doh\.pub|dns\.alidns\.com)\/dns-query$/) ||
+        !known(dns.fallback, /^tls:\/\/1\.1\.1\.1:853$/) ||
+        !known(dns["proxy-server-nameserver"], /^https:\/\/doh\.pub\/dns-query$/) || dns["direct-nameserver"]?.length) return;
+    delete dns.fallback;
+    delete dns["fallback-filter"];
+  }
+  dns["default-nameserver"] = domestic.map(n => n.split("#")[0]);
+  if (adapter.kind !== "qianlink") {
+    dns["proxy-server-nameserver"] = domestic;
+    dns["direct-nameserver"] = domestic;
+    dns.nameserver = ["https://9.9.9.10/dns-query#" + mainName, "https://94.140.14.140/dns-query#" + mainName];
+  }
+  const policy = dns["nameserver-policy"] || {};
+  const domesticKey = "rule-set:" + NS + "geolocation-cn";
+  if (!(domesticKey in policy)) policy[domesticKey] = domestic;
+  dns["nameserver-policy"] = policy;
+  if ((dns["fake-ip-filter-mode"] || "blacklist") === "blacklist") {
+    dns["enhanced-mode"] = "fake-ip";
+    dns["fake-ip-range"] = dns["fake-ip-range"] || "198.18.0.1/15";
+    dns["fake-ip-filter"] = unique(["rule-set:" + NS + "private", "rule-set:" + NS + "geolocation-cn", ...(dns["fake-ip-filter"] || [])]);
+  }
+  if (!dns.listen || dns.listen === "127.0.0.1:1053") {
+    dns.listen = MOBILE_CLIENT === "Bettbox" ? "127.0.0.1:10053" : "127.0.0.1:1053";
+  }
+}
+
 function detectSubscription(config) {
-  const names = new Set((config["proxy-groups"] || []).map(g => g.name));
+  const groups = config["proxy-groups"] || [];
+  const names = new Set(groups.map(g => g.name));
   if (names.has("MNKCloud")) return { kind: "mnk", main: "MNKCloud", catchName: "漏网之鱼" };
-  if (names.has("🔰 选择节点") && names.has("🌏 爱奇艺&哔哩哔哩")) {
+  // Match the service layout, not a price tier, proxy protocol or a fixed list of nodes.
+  if (names.has("🔰 选择节点") && names.has("🌏 爱奇艺&哔哩哔哩") &&
+      ["📺 动画疯", "☁️ OneDrive", "🎓学术网站", "🌩️ Cloudflare"].some(n => names.has(n))) {
     return { kind: "ikuuu", main: "🔰 选择节点", catchName: "🐟 漏网之鱼" };
   }
-  if (["默认", "WiFi Call", "动态家庭", "静态家庭", "机房"].every(n => names.has(n))) {
+  if (names.has("默认") && (["WiFi Call", "动态家庭", "静态家庭", "机房"].every(n => names.has(n)) ||
+      hasQianlinkSignature(config))) {
     return { kind: "qianlink", main: "默认", catchName: "漏网之鱼" };
   }
+  if (groups.some(g => g.name === "灰狐云互联" && g.type === "select" && Array.isArray(g.proxies)) &&
+      groups.some(g => g.name === "Auto" && g.type === "url-test") &&
+      groups.some(g => g.name === "Fallback" && g.type === "fallback") &&
+      names.has("Final") && (config.rules || []).some(r => /^MATCH,Final$/i.test(r))) {
+    return { kind: "grayfox", main: "灰狐云互联", catchName: "Final" };
+  }
   return null;
+}
+
+function hasQianlinkSignature(config) {
+  const brandRule = (config.rules || []).some(r => /^DOMAIN(?:-SUFFIX)?,(?:[\w-]+\.)*qianlink\.link,DIRECT$/i.test(r));
+  if (!brandRule) return false;
+  return (config.proxies || []).some(n => /qianlink/i.test(n.name) && FEED_NOTICE.test(n.name)) ||
+    Object.keys(config.dns?.["nameserver-policy"] || {}).some(k => /(?:^|\.)qianlink\.link$/i.test(k));
 }
 
 function preserveSourceRules(sourceRules, adapter, mainName, catchName) {
   const priority = [], supplementary = [];
   const generic = new Set([adapter.main, "自动选择", "故障转移", adapter.catchName]);
   const replaceable = new Set(["🇨🇳 国内网站", "🛑 拦截广告"]);
-  for (const rule of sourceRules) {
+  // The one-selector Qianlink feed ends with a generated CN CIDR table and two MATCH rules.
+  // Keep explicit addresses outside that block, including private/no-resolve exceptions.
+  const isChinaRange = r => /^IP-CIDR,(?:\d+\.){3}\d+\/\d+,DIRECT$/i.test(r);
+  let chinaStart = sourceRules.length, chinaEnd = sourceRules.length;
+  if (adapter.kind === "qianlink") {
+    const beforeDns = sourceRules.findIndex(r => /^DST-PORT,53,默认$/i.test(r));
+    if (beforeDns >= 0) {
+      let start = beforeDns;
+      while (start && isChinaRange(sourceRules[start - 1])) start--;
+      if (beforeDns - start >= 1000) { chinaStart = start; chinaEnd = beforeDns; }
+    }
+  }
+  for (let i = 0; i < sourceRules.length; i++) {
+    if (i >= chinaStart && i < chinaEnd) continue;
+    const rule = sourceRules[i];
     const p = splitRule(rule);
     const type = p[0].toUpperCase();
+    if (adapter.kind === "qianlink" && type === "PROCESS-NAME" && /^com\.[\w.]+$/.test(p[1]) && p[2] === "REJECT") {
+      priority.push(rule);
+      continue;
+    }
     if (["MATCH", "FINAL", "GEOIP", "GEOSITE", "PROCESS-NAME", "PROCESS-PATH", "PROCESS-NAME-REGEX"].includes(type)) continue;
     if (type === "DOMAIN-KEYWORD" && p[1] === ".") continue;
     const at = p.length - (p[p.length - 1].toLowerCase() === "no-resolve" ? 2 : 1);
     const target = p[at];
     if (replaceable.has(target)) continue;
+    // Shared CDN ranges can host unrelated applications. Retain Cloudflare domains, not blanket IP rules.
+    if (adapter.kind === "ikuuu" && target === "🌩️ Cloudflare" && /^IP-CIDR6?$/.test(type)) continue;
     if (generic.has(target)) {
       // Ikuuu's thousands of generic foreign entries are replaced, not stacked.
       if (adapter.kind === "ikuuu") continue;
       p[at] = target === adapter.catchName ? catchName : mainName;
-      if (type === "DOMAIN" || (type === "IP-CIDR" && ["1.1.1.1/32", "8.8.8.8/32"].includes(p[1]))) {
+      if (type === "IP-CIDR" && ["1.1.1.1/32", "8.8.8.8/32"].includes(p[1])) {
         priority.push(p.join(","));
       } else if (adapter.kind === "qianlink") {
         supplementary.push(p.join(","));
+      } else if (type === "DOMAIN") {
+        priority.push(p.join(","));
       }
     } else {
       priority.push(p.join(","));
