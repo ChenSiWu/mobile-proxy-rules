@@ -58,6 +58,7 @@ Qianlink、iKuuu 的自动选择与故障转移均使用本订阅全部实际线
 MNKCloud 仅对已识别的 `redir-host` 源配置及本脚本的旧 DNS 输出做窄适配：采用 Fake-IP，保留 IPv6、原加密国内 DNS、加密节点引导、私有 policy 与 hosts，不新增公网明文 DNS 或关闭证书校验。海外使用 Quad9 无拦截版与 AdGuard 不过滤版 DoH，并显式绑定本订阅主组；两条上游是并发竞速，不是先后回退。
 
 - FlClash 使用 `https://dns10.quad9.net/dns-query` 和 `https://unfiltered.adguard-dns.com/dns-query`。
+- 仅在 FlClash 的 MNKCloud 托管 DNS 中，国内域名规则集仍排在首位，Google 和 YouTube 域名规则集显式使用经主组的同一加密池，避免部分真实查询超时。保留订阅已有的同名策略和其他例外，不改业务组、节点或其他订阅。验收时要检查真实 TXT、MX、NS 应答，不能只看网页或 Fake-IP。
 - Bettbox 使用对应的 `https://9.9.9.10/dns-query` 和 `https://94.140.14.140/dns-query`，保留正常 IP SAN 证书校验。实测当前 AnyTLS 节点的域名目标路径返回不匹配证书，而相同 DNS SNI 下仅把代理目的地址换为 IP 即正常；不能据此笼统归因客户端 DNS、bootstrap 或外层 TLS。不能通过跳过证书校验解决此类错误。
 - 已知默认监听 `127.0.0.1:1053` 在 Bettbox 改为 `127.0.0.1:10053`，FlClash 保持 `127.0.0.1:1053`。暂停的客户端仍可能持有 DNS socket，需避免抢占。自定义监听地址、未知订阅与两个官方脚本不强制改写。
 - `lan/local/localhost/home.arpa` 仍交给系统处理，属于局域网例外，可能使用本地网络的未加密 DNS；不把它描述成所有 DNS 都已加密。Android VPN 的 DNS 接管、真实海外解析与 Fake-IP 应答必须分别实测；加密 DNS 不等于全应用、全网络无泄漏保证。

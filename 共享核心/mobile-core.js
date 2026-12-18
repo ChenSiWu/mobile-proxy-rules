@@ -255,6 +255,16 @@ function protectMobileTraffic(config, adapter, mainName) {
   if (managedDns) {
     // The matched templates have HTTPS upstreams ending in #<main group>.
     config.dns.nameserver = config.dns.nameserver.map(url => url + "&ecs=0.0.0.0/0&ecs-override=true");
+    if (adapter.kind === "mnk" && MOBILE_CLIENT === "FlClash") {
+      const policy = config.dns["nameserver-policy"];
+      const cn = "rule-set:" + NS + "geolocation-cn";
+      config.dns["nameserver-policy"] = {
+        [cn]: policy[cn],
+        ["rule-set:" + NS + "google"]: config.dns.nameserver.slice(),
+        ["rule-set:" + NS + "youtube"]: config.dns.nameserver.slice(),
+        ...policy,
+      };
+    }
     const relay = NS + "dns_relay";
     if (config.proxies.some(p => p.name === relay) || config["proxy-groups"].some(g => g.name === relay)) {
       throw new Error("Reserved DNS relay name collision");
